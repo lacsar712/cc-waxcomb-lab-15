@@ -5,6 +5,12 @@ from __future__ import annotations
 from typing import Any
 
 from db import audit, connect, now_iso
+from services import triad_ledger
+
+
+def sync_triad(shift_no: str, actor: str = "system"):
+    """掺假筛查状态落账后重算三联读齐备集合（键捺进/拒回刷）。"""
+    return triad_ledger.sync_triad(shift_no, actor)
 
 
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
@@ -49,6 +55,7 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
         )
         conn.commit()
         item_id = int(cur.lastrowid)
+    sync_triad(str(data.get("shift_no") or ""), actor)
     audit("adulteration_screen", item_id, "create", "掺假筛查写入", actor)
     item = get_item(item_id)
     if not item:
@@ -70,6 +77,7 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
             (status, now_iso(), item_id),
         )
         conn.commit()
+    sync_triad(str(old.get("shift_no") or ""), actor)
     audit("adulteration_screen", item_id, "status", transition_note("adulteration_screen", str(old.get("status")), status), actor)
     item = get_item(item_id)
     if not item:

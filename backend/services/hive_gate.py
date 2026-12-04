@@ -3,10 +3,13 @@
 from __future__ import annotations
 from typing import Any
 from db import connect
+from services import triad_ledger
 from services.wax_rules import readiness_from_snapshot
 
 
 def snapshot(shift_no: str) -> dict[str, Any]:
+    # 取数前先按三张正式表重算齐备集合，保证联读账实一致（防历史未落账）
+    triad_ledger.sync_triad(shift_no)
     with connect() as conn:
         shift = conn.execute(
             "SELECT * FROM harvest_shift WHERE shift_no=? ORDER BY id DESC LIMIT 1", (shift_no,)
@@ -49,6 +52,7 @@ def snapshot(shift_no: str) -> dict[str, Any]:
         "fill": dict(fill) if fill else None,
         "label": dict(label) if label else None,
     }
+    snap["triad"] = triad_ledger.evaluate_shift(shift_no)
     snap["readiness"] = readiness_from_snapshot(snap)
     return snap
 
@@ -68,6 +72,16 @@ def triage() -> dict[str, Any]:
             hints.append({"kind": "水分未测", "ref": row["shift_no"], "text": "水分未测禁掺假筛查"})
         for row in conn.execute("SELECT * FROM adulteration_screen WHERE status IN ('未清','可疑')").fetchall():
             hints.append({"kind": "掺假未清", "ref": row["shift_no"], "text": "掺假未清禁立灌装批"})
+        # 三联读聚合闸：巢脾/水分折射/掺假任一缺即刷阻断，非单维掺假
+        for srow in conn.execute("SELECT DISTINCT shift_no FROM harvest_shift ORDER BY shift_no").fetchall():
+            shift_no = srow["shift_no"]
+            missing = triad_ledger.missing_dims(shift_no)
+            if missing:
+                hints.append({
+                    "kind": "三联读未齐",
+                    "ref": shift_no,
+                    "text": "巢脾/水分折射/掺假三项未齐禁灌装，缺：" + "、".join(missing),
+                })
         for row in conn.execute("SELECT * FROM adulteration_screen WHERE status='退蜜'").fetchall():
             hints.append({"kind": "退蜜", "ref": row["shift_no"], "text": "退蜜判定禁封标签"})
         for row in conn.execute("SELECT * FROM fill_batch WHERE status='已出库'").fetchall():

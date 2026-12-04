@@ -2,9 +2,15 @@
 """蜂巢脾蜜检台 · 灌装批（养蜂主链，非渥堆/色牢度/冷链同骨）。"""
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from db import audit, connect, now_iso
+from services import triad_ledger
+
+
+class FillGateError(ValueError):
+    """三联读未齐/重复立批等立灌闸口拒绝，拒因留灌装条。"""
 
 
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
@@ -34,6 +40,14 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
         raise ValueError("status不能为空")
     data["liters"] = float(data["liters"])
 
+    shift_no = str(data["shift_no"])
+    # 三联读闸：只认齐备集合，任一项缺即拒，拒因点明缺项（非单维掺假）
+    missing = triad_ledger.missing_dims(shift_no)
+    if missing:
+        raise FillGateError(
+            "巢脾/水分折射/掺假三项未齐禁灌装，缺：" + "、".join(missing)
+        )
+
     data["created_at"] = now_iso()
     data["updated_at"] = now_iso()
     if 'actor' in ['fill_no', 'shift_no', 'liters', 'status', 'note', 'actor', 'created_at', 'updated_at']:
@@ -41,14 +55,34 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     cols = ['fill_no', 'shift_no', 'liters', 'status', 'note', 'actor', 'created_at', 'updated_at']
     values = [data.get(c) for c in cols]
     ph = ", ".join("?" for _ in cols)
-    with connect() as conn:
-        cur = conn.execute(
-            "INSERT INTO fill_batch (" + ", ".join(cols) + ") VALUES (" + ph + ")",
-            values,
-        )
-        conn.commit()
-        item_id = int(cur.lastrowid)
-    audit("fill_batch", item_id, "create", "灌装批写入", actor)
+    # 立即事务 + 双唯一约束：同班次/同号并发立灌只准一单成功。
+    # 撞写锁的一方退避重连重试，待持锁事务提交后改撞唯一约束，稳定落到"重复立批"拒绝。
+    deadline = time.monotonic() + 5.0
+    item_id: int | None = None
+    while True:
+        conn = connect()
+        conn.isolation_level = None  # autocommit，显式开立即事务，避开 sqlite3 隐式事务
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute(
+                "INSERT INTO fill_batch (" + ", ".join(cols) + ") VALUES (" + ph + ")",
+                values,
+            )
+            item_id = int(cur.lastrowid)
+            conn.commit()
+            break
+        except Exception as exc:  # noqa: BLE001
+            conn.rollback()
+            msg = str(exc)
+            if "UNIQUE" in msg or "unique" in msg:
+                raise FillGateError("该班次已立灌装批，禁止同窗双轨双落") from exc
+            if "locked" in msg and time.monotonic() < deadline:
+                time.sleep(0.05)
+                continue
+            raise
+        finally:
+            conn.close()
+    audit("fill_batch", item_id, "create", "灌装批写入（三联读齐备）", actor)
     item = get_item(item_id)
     if not item:
         raise ValueError("写入后读取失败")
